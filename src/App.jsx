@@ -4313,6 +4313,7 @@ function App() {
     { id: 'receivables', label: '수금 관리', icon: Calendar, roles: ['admin'] },
     { id: 'results', label: '평가 결과', icon: Award, roles: ['admin', 'manager', 'evaluator'] },
     { id: 'salary', label: '급여 산정', icon: Wallet, roles: ['admin'] },
+    { id: 'severance', label: '퇴직금 예정', icon: Wallet, roles: ['admin'] },
     { id: 'analytics', label: '통계 분석', icon: PieIcon, roles: ['admin', 'manager'] },
     { id: 'history', label: '다년도 이력', icon: History, roles: ['admin'] },
     { id: 'notify', label: '이메일 통보', icon: Mail, roles: ['admin'] },
@@ -4442,6 +4443,7 @@ function App() {
             {activeTab === 'monthclose' && <MonthCloseView projects={projects} employees={employees} bulkUpsertProjects={bulkUpsertProjects} bulkUpsertOverheads={bulkUpsertOverheads} bulkSetEmpLedger={bulkSetEmpLedger} currentYear={currentYear} policy={policy} />}
             {activeTab === 'results' && <ResultsView user={user} employees={visibleEmployees} results={results} comments={comments} scores={scores} selfScores={selfScores} policy={policy} currentYear={currentYear} history={history} navigateToHistory={navigateToHistory} closeYearSnapshot={closeYearSnapshot} />}
             {activeTab === 'salary' && <SalaryView employees={employees} results={results} stats={stats} />}
+            {activeTab === 'severance' && <SeveranceView employees={employees} loans={loans} policy={policy} setPolicy={setPolicy} />}
             {activeTab === 'analytics' && <AnalyticsView employees={visibleEmployees} results={results} policy={policy} stats={stats} />}
             {activeTab === 'history' && <HistoryView history={history} employees={employees} results={results} currentYear={currentYear} highlight={historyHighlight} />}
             {activeTab === 'notify' && <NotifyView employees={employees} results={results} currentYear={currentYear} />}
@@ -5819,6 +5821,188 @@ function BorrowingsView({ borrowings, setBorrowings, cashCfg }) {
     </div>
   );
 }
+// ══════════════════════════════════════════════════════════════════
+//  퇴직금 예정 — 근로자퇴직급여 보장법 제8조 기준 산정
+//   퇴직금 = 1일 평균임금 × 30일 × 계속근로일수 ÷ 365
+//   ★ 근로기준법 제2조 제2항: 평균임금이 통상임금보다 적으면 통상임금을 평균임금으로 한다.
+//     산정기간(3개월)이 92일처럼 길면 평균임금 일액이 통상임금 일액보다 낮아지는 일이 흔해
+//     두 값을 모두 구해 큰 쪽을 쓴다.
+//   ★ 식대·차량유지비는 정기적·일률적·고정적으로 지급되면 통상임금에 포함(대법원 전합 2013다89399).
+//     실비변상 성격이면 제외 — 화면에서 토글로 두 경우를 모두 볼 수 있게 했다.
+//   ★ 상여금·연차수당·연장근로수당은 급여대장에서 확인해 수동 가산(평균임금만 상승).
+// ══════════════════════════════════════════════════════════════════
+function SeveranceView({ employees, loans, policy, setPolicy }) {
+  const cfg = (policy && policy.severance) || {};
+  const [asOf, setAsOf] = React.useState(cfg.asOf || new Date().toISOString().slice(0, 10));
+  const [inclMeal, setInclMeal] = React.useState(cfg.inclMeal !== false);
+  const [workH, setWorkH] = React.useState(Number(cfg.workHours) || 209);
+  const [picked, setPicked] = React.useState(cfg.picked || []);
+  const [extra, setExtra] = React.useState(cfg.extra || {});   // { empId: {bonus, annual, ot} } 3개월 환산 가산액
+
+  const parseD = (v) => { const m = String(v || '').match(/(\d{4})\D(\d{1,2})\D(\d{1,2})/); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
+  const calc = (e) => {
+    const hire = parseD(e.hireDate), out = parseD(asOf);
+    if (!hire || !out) return null;
+    const days = Math.floor((out - hire) / 86400000) + 1;
+    if (days <= 0) return null;
+    const base = Number(e.baseSalary) || 0, allw = Number(e.allowance) || 0, meal = Number(e.mealCar) || 0;
+    const mon = base + allw + (inclMeal ? meal : 0);
+    // 평균임금 산정기간 = 퇴직일 이전 3개월
+    const p0 = new Date(out); p0.setMonth(p0.getMonth() - 3); p0.setDate(p0.getDate() + 1);
+    const pDays = Math.floor((out - p0) / 86400000) + 1;
+    const ex = extra[e.id] || {};
+    const addSum = (Number(ex.bonus) || 0) + (Number(ex.annual) || 0) + (Number(ex.ot) || 0);
+    const avg = pDays > 0 ? (mon * 3 + addSum) / pDays : 0;     // 1일 평균임금
+    const hourly = workH > 0 ? Math.round(mon / workH) : 0;      // 시간급 통상임금
+    const daily = hourly * 8;                                     // 1일 통상임금
+    const useAvg = avg >= daily;
+    const used = Math.max(avg, daily);
+    const sev = Math.round(used * 30 * days / 365);
+    const yrs = Math.floor(days / 365), mos = Math.floor((days % 365) / 30);
+    return { days, yrs, mos, mon, pDays, avg, hourly, daily, used, useAvg, sev, addSum };
+  };
+  const loanOf = (id) => {
+    const ls = (loans || []).filter(l => l.empId === id);
+    return ls.reduce((a, l) => a + Math.max(0, (Number(l.principal) || 0) - (l.repayments || []).reduce((x, r) => x + (Number(r.amount) || 0), 0)), 0);
+  };
+  const rows = (employees || []).filter(e => picked.includes(e.id)).map(e => ({ e, c: calc(e), loan: loanOf(e.id) })).filter(x => x.c);
+  const total = rows.reduce((a, r) => a + r.c.sev, 0);
+  const totalLoan = rows.reduce((a, r) => a + r.loan, 0);
+  const save = () => {
+    if (!setPolicy) return;
+    setPolicy(pv => ({ ...pv, severance: { asOf, inclMeal, workHours: workH, picked, extra } }));
+  };
+  const dueDate = (() => { const d = parseD(asOf); if (!d) return ''; d.setDate(d.getDate() + 14); return d.toISOString().slice(0, 10); })();
+
+  return (
+    <div style={{ maxWidth: 1320 }}>
+      <SectionTitle icon={Wallet} title="퇴직금 예정" sub="근로자퇴직급여 보장법 제8조 · 평균임금과 통상임금 중 큰 값으로 산정" />
+
+      <div style={{ ...card(), padding: S[4], marginBottom: S[4], display: 'flex', gap: S[4], flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        <label style={{ fontSize: 12 }}>퇴직(예정)일<br />
+          <input type="date" value={asOf} onChange={e => setAsOf(e.target.value)}
+            style={{ marginTop: 4, padding: '6px 8px', border: `1px solid ${T.border}`, borderRadius: 5, fontSize: 12.5 }} />
+        </label>
+        <label style={{ fontSize: 12 }}>월 소정근로시간<br />
+          <input inputMode="numeric" value={workH} onChange={e => setWorkH(Number(String(e.target.value).replace(/\D/g, '')) || 0)}
+            style={{ marginTop: 4, padding: '6px 8px', border: `1px solid ${T.border}`, borderRadius: 5, fontSize: 12.5, width: 90, textAlign: 'right' }} />
+        </label>
+        <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6, paddingBottom: 6 }}>
+          <input type="checkbox" checked={inclMeal} onChange={e => setInclMeal(e.target.checked)} />
+          식대·차량유지비를 통상임금에 포함
+        </label>
+        <div style={{ flex: 1 }} />
+        {setPolicy && <Button size="sm" variant="outline" onClick={save}>설정 저장</Button>}
+      </div>
+
+      <div style={{ ...card(), padding: S[4], marginBottom: S[4] }}>
+        <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: S[2] }}>대상자 선택</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: S[2] }}>
+          {(employees || []).filter(e => e.status !== 'resigned').sort((a, b) => String(a.name).localeCompare(String(b.name))).map(e => (
+            <label key={e.id} style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4,
+              padding: '4px 9px', border: `1px solid ${picked.includes(e.id) ? T.brand : T.border}`, borderRadius: 5,
+              background: picked.includes(e.id) ? T.surfaceAlt : 'transparent', cursor: 'pointer' }}>
+              <input type="checkbox" checked={picked.includes(e.id)}
+                onChange={() => setPicked(p => p.includes(e.id) ? p.filter(x => x !== e.id) : [...p, e.id])} />
+              {e.name}
+            </label>
+          ))}
+        </div>
+      </div>
+
+      {rows.length === 0 ? (
+        <div style={{ ...card(), padding: S[6], textAlign: 'center', color: T.textLight, fontSize: 13 }}>
+          위에서 대상자를 선택하면 예정 퇴직금이 계산됩니다
+        </div>
+      ) : (<>
+        <div style={{ ...card(), padding: S[4], marginBottom: S[4], display: 'flex', gap: S[6], flexWrap: 'wrap' }}>
+          <div><div style={{ fontSize: 11.5, color: T.textMute }}>대상 {rows.length}명 · 예정 퇴직금 합계</div>
+            <div style={{ fontSize: 26, fontWeight: 800, color: T.ink, marginTop: 2 }}>{fmtMoney(total)}원</div></div>
+          {totalLoan > 0 && <div><div style={{ fontSize: 11.5, color: T.textMute }}>대여금 잔액 합계</div>
+            <div style={{ fontSize: 26, fontWeight: 800, color: T.caution, marginTop: 2 }}>{fmtMoney(totalLoan)}원</div></div>}
+          <div><div style={{ fontSize: 11.5, color: T.textMute }}>법정 지급기한 (퇴직일+14일)</div>
+            <div style={{ fontSize: 20, fontWeight: 700, color: T.ink, marginTop: 4 }}>{dueDate}</div></div>
+        </div>
+
+        <div style={{ overflowX: 'auto', marginBottom: S[4] }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5, minWidth: 980 }}>
+            <thead><tr style={{ background: T.surfaceAlt }}>
+              <Th>성명</Th><Th>입사일</Th><Th align="center">계속근로</Th>
+              <Th align="right">월 급여</Th><Th align="right">평균임금 1일</Th><Th align="right">통상임금 1일</Th>
+              <Th align="center">적용</Th><Th align="right">예정 퇴직금</Th><Th align="right">대여금 잔액</Th>
+            </tr></thead>
+            <tbody>
+              {rows.map(({ e, c, loan }) => (
+                <tr key={e.id} style={{ borderTop: `1px solid ${T.divider}` }}>
+                  <Td><strong>{e.name}</strong><div style={{ fontSize: 10.5, color: T.textLight }}>{e.position}</div></Td>
+                  <Td style={{ fontSize: 11.5 }}>{e.hireDate}</Td>
+                  <Td align="center" style={{ fontSize: 11.5 }}>{c.days.toLocaleString()}일<div style={{ fontSize: 10.5, color: T.textLight }}>{c.yrs}년 {c.mos}개월</div></Td>
+                  <Td align="right" mono>{fmtMoney(c.mon)}</Td>
+                  <Td align="right" mono style={{ color: c.useAvg ? T.ink : T.textLight }}>{fmtMoney(Math.round(c.avg))}</Td>
+                  <Td align="right" mono style={{ color: c.useAvg ? T.textLight : T.ink }}>{fmtMoney(c.daily)}</Td>
+                  <Td align="center" style={{ fontSize: 11, fontWeight: 700, color: T.brand }}>{c.useAvg ? '평균임금' : '통상임금'}</Td>
+                  <Td align="right" mono style={{ fontWeight: 800 }}>{fmtMoney(c.sev)}</Td>
+                  <Td align="right" mono style={{ color: loan > 0 ? T.caution : T.textLight }}>{loan > 0 ? fmtMoney(loan) : '—'}</Td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ ...card(), padding: S[4], marginBottom: S[4] }}>
+          <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: S[2] }}>평균임금 가산 항목 <span style={{ fontWeight: 400, color: T.textMute, fontSize: 11.5 }}>— 급여대장에서 확인해 3개월 환산액을 입력하면 평균임금이 올라갑니다</span></div>
+          <table style={{ borderCollapse: 'collapse', fontSize: 12 }}>
+            <thead><tr>
+              <Th style={{ fontSize: 10.5 }}>성명</Th>
+              <Th align="right" style={{ fontSize: 10.5 }}>상여금 (연간×3/12)</Th>
+              <Th align="right" style={{ fontSize: 10.5 }}>연차수당 (×3/12)</Th>
+              <Th align="right" style={{ fontSize: 10.5 }}>연장·야간수당 (3개월)</Th>
+            </tr></thead>
+            <tbody>
+              {rows.map(({ e }) => {
+                const ex = extra[e.id] || {};
+                const set = (k, v) => setExtra(p => ({ ...p, [e.id]: { ...(p[e.id] || {}), [k]: v } }));
+                const inp = (k) => (
+                  <input inputMode="numeric" value={fmtInput(ex[k])} onChange={ev => set(k, parseInput(ev.target.value))}
+                    style={{ padding: '4px 7px', border: `1px solid ${T.border}`, borderRadius: 4, fontSize: 11.5, width: 120, textAlign: 'right' }} />
+                );
+                return (<tr key={e.id} style={{ borderTop: `1px solid ${T.divider}` }}>
+                  <Td style={{ fontSize: 12 }}>{e.name}</Td>
+                  <Td align="right">{inp('bonus')}</Td>
+                  <Td align="right">{inp('annual')}</Td>
+                  <Td align="right">{inp('ot')}</Td>
+                </tr>);
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {totalLoan > 0 && (
+          <div style={{ ...card({ borderLeft: `4px solid ${T.caution}` }), padding: S[4], marginBottom: S[4], background: T.surfaceAlt }}>
+            <div style={{ fontSize: 13, fontWeight: 800, marginBottom: S[2] }}>대여금이 있는 대상자가 있습니다</div>
+            <div style={{ fontSize: 12.5, lineHeight: 1.85, color: T.textMute }}>
+              퇴직금도 임금이므로 <strong>근로기준법 제43조</strong>의 전액지급 원칙이 적용됩니다. 회사가 대여금 채권으로
+              퇴직금을 <strong>일방적으로 상계하는 것은 허용되지 않습니다.</strong><br />
+              대법원 2001다25184 판결은 근로자의 동의가 <strong>「자유로운 의사에 터잡아 이루어졌다고 인정할 만한 합리적 이유가
+              객관적으로 존재하는 때」</strong>에만 상계를 인정하며, 그 판단은 엄격하게 합니다.<br />
+              또한 <strong>근로기준법 제21조</strong>는 근로할 것을 조건으로 하는 전대채권과 임금의 상계를 예외 없이 금지합니다.
+              대여금 약정에 근무기간 조건이 붙어 있으면 동의가 있어도 상계할 수 없습니다.<br />
+              <span style={{ color: T.alert, fontWeight: 700 }}>→ 상계 전 별도의 서면 동의서를 받고, 노무사 검토를 거치시기 바랍니다.</span>
+            </div>
+          </div>
+        )}
+      </>)}
+
+      <div style={{ fontSize: 11.5, color: T.textMute, lineHeight: 1.9 }}>
+        <strong>산정 방식</strong> · 퇴직금 = 1일 금액 × 30일 × 계속근로일수 ÷ 365 (근퇴법 제8조)<br />
+        평균임금 = (퇴직일 이전 3개월 임금총액 + 가산항목) ÷ 그 기간의 총일수 (근기법 제2조①6)<br />
+        통상임금 1일 = 월 급여 ÷ 월 소정근로시간 × 8시간 · 평균임금이 이보다 적으면 통상임금을 적용 (근기법 제2조②)<br />
+        지급기한 = 퇴직일부터 14일 이내 (근퇴법 제9조) · 위 금액은 세전이며 퇴직소득세는 별도입니다
+      </div>
+    </div>
+  );
+}
+
 function LoansView({ loans, setLoans, employees }) {
   const [form, setForm] = React.useState(null); // null | {id?, empId, principal, rate, startDate, monthly, note}
   const [repay, setRepay] = React.useState(null); // {loanId, amount, date, note}
